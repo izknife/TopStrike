@@ -6,6 +6,8 @@ import android.opengl.Matrix;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
@@ -24,9 +26,12 @@ public class Renderer implements GLSurfaceView.Renderer {
         " float d = max(dot(normalize(vN), normalize(vec3(0.4, 1.0, 0.3))), 0.0);" +
         " gl_FragColor = vec4(c * (0.45 + 0.55 * d), 1.0); }";
 
-    static final float[] FLOOR = {0.30f, 0.50f, 0.30f}, WALL = {0.55f, 0.57f, 0.62f},
-        CRATE = {0.72f, 0.52f, 0.26f}, DARK = {0.15f, 0.15f, 0.18f}, SKINTONE = {0.9f, 0.72f, 0.58f},
-        ALLY = {0.25f, 0.45f, 0.85f}, BOT = {0.80f, 0.25f, 0.25f}, YELLOW = {1f, 0.9f, 0.3f};
+    static final float[] FLOOR = {0.76f, 0.68f, 0.50f}, FLOOR_DM = {0.30f, 0.50f, 0.30f},
+        WALL = {0.62f, 0.55f, 0.45f}, WALL_DM = {0.55f, 0.57f, 0.62f}, CRATE = {0.72f, 0.52f, 0.26f},
+        DARK = {0.15f, 0.15f, 0.18f}, SKINTONE = {0.9f, 0.72f, 0.58f},
+        TCOL = {0.85f, 0.60f, 0.25f}, CTCOL = {0.25f, 0.45f, 0.85f}, ALLY = {0.25f, 0.45f, 0.85f},
+        BOT = {0.80f, 0.25f, 0.25f}, YELLOW = {1f, 0.9f, 0.3f}, RED = {0.9f, 0.1f, 0.1f},
+        SITE_A = {1.0f, 0.55f, 0.15f}, SITE_B = {0.25f, 0.75f, 0.95f};
 
     final Game game;
     final Game.Input in;
@@ -35,11 +40,34 @@ public class Renderer implements GLSurfaceView.Renderer {
     final float[] lineData = new float[12];
     final float[] proj = new float[16], view = new float[16], vp = new float[16];
     final float[] m = new float[16], base = new float[16];
+    final List<float[]> walls = new ArrayList<>(), decals = new ArrayList<>();
+    float aspect = 1.7f;
     long last;
 
     public Renderer(Game game, Game.Input in) {
         this.game = game;
         this.in = in;
+        // соседние клетки одной высоты склеиваем в один длинный блок: меньше вызовов отрисовки
+        for (int j = 0; j < game.rows; j++) {
+            int i = 0;
+            while (i < game.cols) {
+                float h = game.hgt[i][j];
+                if (h > 0) {
+                    int k = i;
+                    while (k + 1 < game.cols && game.hgt[k + 1][j] == h) k++;
+                    walls.add(new float[]{i * Game.CELL, j * Game.CELL, (k - i + 1) * Game.CELL, h});
+                    i = k + 1;
+                } else {
+                    int zn = game.zone[i][j];
+                    if (zn > 0) {
+                        int k = i;
+                        while (k + 1 < game.cols && game.zone[k + 1][j] == zn) k++;
+                        decals.add(new float[]{i * Game.CELL, j * Game.CELL, (k - i + 1) * Game.CELL, zn});
+                        i = k + 1;
+                    } else i++;
+                }
+            }
+        }
     }
 
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
@@ -61,7 +89,7 @@ public class Renderer implements GLSurfaceView.Renderer {
 
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
         GLES20.glViewport(0, 0, w, h);
-        Matrix.perspectiveM(proj, 0, 70f, (float) w / Math.max(1, h), 0.05f, 120f);
+        aspect = (float) w / Math.max(1, h);
     }
 
     @Override public void onDrawFrame(GL10 gl) {
@@ -69,22 +97,48 @@ public class Renderer implements GLSurfaceView.Renderer {
         float dt = last == 0 ? 0.016f : Math.min(0.05f, (now - last) / 1e9f);
         last = now;
 
+        // --- ввод ---
         Game.Player me = game.local;
         float[] look = in.takeLook();
-        me.yaw += look[0];
-        me.pitch = Math.max(-1.4f, Math.min(1.4f, me.pitch + look[1]));
-        me.mx = in.mx; me.mz = in.mz; me.fire = in.fire;
+        float sens = me.scoped ? 0.35f : 1f;
+        me.yaw += look[0] * sens;
+        me.pitch = Math.max(-1.4f, Math.min(1.4f, me.pitch + look[1] * sens));
+        me.mx = in.mx; me.mz = in.mz; me.fire = in.fire; me.use = in.use;
+        boolean canScope = Weapons.ALL[me.weapon].scope;
+        if (!canScope) in.scope = false;
+        me.scoped = in.scope && canScope && me.alive();
         if (in.reload) { me.reload = true; in.reload = false; }
         int w = in.weapon;
-        if (w >= 0) { in.weapon = -1; game.setWeapon(me, w); }
+        if (w >= 0) {
+            in.weapon = -1;
+            if (game.defuse) game.switchTo(me, w); else game.setWeapon(me, w);
+        }
         game.update(dt);
+
+        // --- камера (если убит, смотрим глазами живого напарника) ---
+        Game.Player cam = me;
+        if (!me.alive() && game.defuse) {
+            Game.Player any = null;
+            cam = null;
+            for (Game.Player p : game.players) {
+                if (!p.alive()) continue;
+                if (p.team == me.team) { cam = p; break; }
+                if (any == null) any = p;
+            }
+            if (cam == null) cam = any;
+            if (cam == null) cam = me;
+        }
+        boolean self = cam == me;
+        float fov = self && me.scoped ? 20f : 70f;
+        Matrix.perspectiveM(proj, 0, fov, aspect, 0.05f, 150f);
 
         GLES20.glClearColor(0.53f, 0.74f, 0.90f, 1f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
 
-        float cp = (float) Math.cos(me.pitch);
-        float dx = (float) Math.sin(me.yaw) * cp, dy = (float) Math.sin(me.pitch), dz = (float) -Math.cos(me.yaw) * cp;
-        Matrix.setLookAtM(view, 0, me.x, Game.EYE, me.z, me.x + dx, Game.EYE + dy, me.z + dz, 0f, 1f, 0f);
+        float pit = cam.pitch + (self ? cam.punch : 0f);
+        float cp = (float) Math.cos(pit);
+        float dx = (float) Math.sin(cam.yaw) * cp, dy = (float) Math.sin(pit), dz = (float) -Math.cos(cam.yaw) * cp;
+        Matrix.setLookAtM(view, 0, cam.x, Game.EYE, cam.z, cam.x + dx, Game.EYE + dy, cam.z + dz, 0f, 1f, 0f);
         Matrix.multiplyMM(vp, 0, proj, 0, view, 0);
 
         GLES20.glUseProgram(prog);
@@ -95,30 +149,43 @@ public class Renderer implements GLSurfaceView.Renderer {
         float W = game.cols * Game.CELL, D = game.rows * Game.CELL;
         Matrix.setIdentityM(m, 0);
         Matrix.translateM(m, 0, W / 2f, -0.05f, D / 2f);
-        box(m, W, 0.05f, D, FLOOR);
+        box(m, W, 0.05f, D, game.defuse ? FLOOR : FLOOR_DM);
+
+        // зоны закладки бомбы
+        for (float[] d : decals) {
+            Matrix.setIdentityM(m, 0);
+            Matrix.translateM(m, 0, d[0] + d[2] / 2f, 0f, d[1] + Game.CELL / 2f);
+            box(m, d[2], 0.03f, Game.CELL, d[3] == 1f ? SITE_A : SITE_B);
+        }
 
         // стены и ящики
-        for (int j = 0; j < game.rows; j++)
-            for (int i = 0; i < game.cols; i++) {
-                float h = game.hgt[i][j];
-                if (h <= 0) continue;
-                Matrix.setIdentityM(m, 0);
-                Matrix.translateM(m, 0, (i + 0.5f) * Game.CELL, 0f, (j + 0.5f) * Game.CELL);
-                box(m, Game.CELL, h, Game.CELL, h > 2f ? WALL : CRATE);
-            }
+        for (float[] b : walls) {
+            Matrix.setIdentityM(m, 0);
+            Matrix.translateM(m, 0, b[0] + b[2] / 2f, 0f, b[1] + Game.CELL / 2f);
+            box(m, b[2], b[3], Game.CELL, b[3] > 2f ? (game.defuse ? WALL : WALL_DM) : CRATE);
+        }
+
+        // бомба на земле
+        if (game.bombState == 1 || game.bombState == 2) {
+            boolean blink = game.bombState == 2 && (now / 250000000L) % 2 == 0;
+            Matrix.setIdentityM(m, 0);
+            Matrix.translateM(m, 0, game.bombX, 0.03f, game.bombZ);
+            box(m, 0.5f, 0.25f, 0.35f, blink ? YELLOW : RED);
+        }
 
         // другие игроки и боты
         for (Game.Player p : game.players) {
-            if (p == me || !p.alive()) continue;
+            if (p == cam || !p.alive()) continue;
             Matrix.setIdentityM(base, 0);
             Matrix.translateM(base, 0, p.x, 0f, p.z);
             Matrix.rotateM(base, 0, (float) Math.toDegrees(-p.yaw), 0f, 1f, 0f);
-            float[] body = p.bot ? BOT : ALLY;
+            float[] body = p.team == Game.T ? TCOL : p.team == Game.CT ? CTCOL : (p.bot ? BOT : ALLY);
+            Weapons.W pw = Weapons.ALL[Math.max(0, Math.min(p.weapon, Weapons.ALL.length - 1))];
             part(-0.13f, 0f, 0f, 0.20f, 0.80f, 0.25f, DARK);
             part(0.13f, 0f, 0f, 0.20f, 0.80f, 0.25f, DARK);
             part(0f, 0.8f, 0f, 0.60f, 0.70f, 0.30f, body);
             part(0f, 1.5f, 0f, 0.28f, 0.28f, 0.28f, SKINTONE);
-            part(0.32f, 1.0f, -0.35f, 0.10f, 0.12f, 0.60f, Skins.color(p.skin));
+            part(0.32f, 1.0f, -0.15f - pw.len / 2f, 0.10f, 0.12f, pw.len, Skins.color(p.skin));
         }
 
         // трассеры выстрелов
@@ -138,16 +205,17 @@ public class Renderer implements GLSurfaceView.Renderer {
         }
 
         // оружие от первого лица (поверх всего)
-        if (me.alive()) {
+        if (self && me.alive() && !me.scoped) {
+            Weapons.W cw = Weapons.ALL[me.weapon];
             GLES20.glClear(GLES20.GL_DEPTH_BUFFER_BIT);
             bindCube();
             GLES20.glUniformMatrix4fv(uVP, 1, false, proj, 0);
             float kick = me.kick * 0.08f, down = me.reloadT > 0 ? 0.15f : 0f;
             Matrix.setIdentityM(m, 0);
-            Matrix.translateM(m, 0, 0.22f, -0.30f - down, -0.55f + kick);
-            box(m, 0.09f, 0.12f, 0.55f, Skins.color(me.skin));
+            Matrix.translateM(m, 0, 0.22f, -0.30f - down, -0.30f - cw.len / 2f + kick);
+            box(m, 0.09f, 0.12f, cw.len, Skins.color(me.skin));
             Matrix.setIdentityM(m, 0);
-            Matrix.translateM(m, 0, 0.22f, -0.27f - down, -0.95f + kick);
+            Matrix.translateM(m, 0, 0.22f, -0.27f - down, -0.30f - cw.len - 0.15f + kick);
             box(m, 0.04f, 0.04f, 0.30f, DARK);
         }
     }

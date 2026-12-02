@@ -22,6 +22,8 @@ public class Net {
     SocketAddress server;
     final Map<SocketAddress, Integer> clients = new ConcurrentHashMap<>();
     final Map<SocketAddress, Long> seen = new ConcurrentHashMap<>();
+    final Map<SocketAddress, Integer> lastBuy = new ConcurrentHashMap<>();
+    volatile int buySeq, buyItem = -1, buySend;
 
     Net(Game g, boolean host, String ip, int skin) {
         this.game = g; this.isHost = host; this.ip = ip; this.skin = skin;
@@ -33,6 +35,9 @@ public class Net {
     public static Net host(Game g) { return new Net(g, true, null, 0); }
     public static Net join(Game g, String ip, int skin) { return new Net(g, false, ip, skin); }
     public void stop() { running = false; }
+
+    /** Клиент просит купить предмет (повторяем пакет несколько раз, UDP может потерять). */
+    public void requestBuy(int item) { buyItem = item; buySeq++; buySend = 4; }
 
     void loop() {
         try {
@@ -79,8 +84,10 @@ public class Net {
         } else {
             Game.Player p = game.local;
             send("IN," + myId + "," + p.mx + "," + p.mz + "," + p.yaw + "," + p.pitch + ","
-                + (p.fire ? 1 : 0) + "," + (p.reload ? 1 : 0) + "," + p.weapon, server);
+                + (p.fire ? 1 : 0) + "," + (p.reload ? 1 : 0) + "," + p.weapon + ","
+                + (p.use ? 1 : 0) + "," + (p.scoped ? 1 : 0), server);
             p.reload = false;
+            if (buySend > 0) { buySend--; send("BUY," + buySeq + "," + buyItem, server); }
         }
     }
 
@@ -91,7 +98,7 @@ public class Net {
                 if (s.startsWith("HELLO,")) {
                     Integer id = clients.get(from);
                     if (id == null) {
-                        Game.Player p = game.addPlayer(false, true, Integer.parseInt(f[1]));
+                        Game.Player p = game.joinHuman(Integer.parseInt(f[1]));
                         id = p.id;
                         clients.put(from, id);
                     }
@@ -107,7 +114,21 @@ public class Net {
                     p.fire = f[6].equals("1");
                     if (f[7].equals("1")) p.reload = true;
                     int w = Integer.parseInt(f[8]);
-                    if (w != p.weapon) game.setWeapon(p, w);
+                    if (w != p.weapon) {
+                        if (game.defuse) game.switchTo(p, w); else game.setWeapon(p, w);
+                    }
+                    p.use = f[9].equals("1");
+                    p.scoped = f[10].equals("1") && Weapons.ALL[p.weapon].scope;
+                } else if (s.startsWith("BUY,")) {
+                    Integer id = clients.get(from);
+                    Game.Player p = id == null ? null : game.byId(id);
+                    if (p == null) return;
+                    int seq = Integer.parseInt(f[1]);
+                    Integer last = lastBuy.get(from);
+                    if (last == null || seq > last) {
+                        lastBuy.put(from, seq);
+                        game.requestBuy(p, Integer.parseInt(f[2]));
+                    }
                 }
             } else {
                 if (s.startsWith("WELCOME,")) {

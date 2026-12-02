@@ -1,6 +1,7 @@
 package com.example.tapgame;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.opengl.GLSurfaceView;
@@ -14,17 +15,22 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.List;
 
 public class GameActivity extends Activity {
     Game game;
     Net net;
     final Game.Input in = new Game.Input();
     GLSurfaceView gl;
-    TextView hud;
+    RadarView radar;
+    TextView top, info, msg;
+    Button weaponBtn, useBtn, buyBtn, scopeBtn;
     final Handler h = new Handler(Looper.getMainLooper());
-    int movePtr = -1, lookPtr = -1, banked, curWeapon = 1;
+    int movePtr = -1, lookPtr = -1, banked;
     float mx0, my0, lx, ly, fx, fy;
-    String hostIp = "";
+    String hostIp = "", notice = "";
+    long noticeUntil;
     boolean joining;
 
     @Override protected void onCreate(Bundle b) {
@@ -32,21 +38,29 @@ public class GameActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         String mode = getIntent().getStringExtra("mode");
         int map = getIntent().getIntExtra("map", 0);
+        int myTeam = getIntent().getIntExtra("team", Game.CT);
         int skin = Skins.selected(this);
 
         game = new Game(Maps.DATA[map]);
-        game.local = game.addPlayer(false, false, skin);
-        game.local.local = true;
         joining = "join".equals(mode);
+        game.local = game.addPlayer(false, false, skin, game.defuse && !joining ? myTeam : -1);
+        game.local.local = true;
         if (joining) {
             game.client = true;
             net = Net.join(game, getIntent().getStringExtra("ip"), skin);
         } else {
             boolean host = "host".equals(mode);
-            int bots = host ? 1 : 3;
-            for (int i = 0; i < bots; i++) {
-                Game.Player bt = game.addPlayer(true, false, i + 1);
-                game.setWeapon(bt, i % 3);
+            if (game.defuse) {
+                for (int i = 0; i < 4; i++) game.addPlayer(true, false, (i + 1) % Skins.ALL.length, myTeam);
+                for (int i = 0; i < 5; i++) game.addPlayer(true, false, (i + 2) % Skins.ALL.length, 1 - myTeam);
+                game.startMatch();
+            } else {
+                game.setWeapon(game.local, 4);
+                int[] pick = {0, 2, 4, 5};
+                for (int i = 0; i < (host ? 1 : 3); i++) {
+                    Game.Player bt = game.addPlayer(true, false, i + 1);
+                    game.setWeapon(bt, pick[i % pick.length]);
+                }
             }
             if (host) {
                 net = Net.host(game);
@@ -70,12 +84,24 @@ public class GameActivity extends Activity {
         cross.setTextSize(30);
         root.addView(cross, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
-        hud = new TextView(this);
-        hud.setTextColor(Color.WHITE);
-        hud.setTextSize(14);
-        hud.setShadowLayer(3f, 1f, 1f, Color.BLACK);
-        hud.setPadding(dp(12), dp(8), 0, 0);
-        root.addView(hud, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START));
+        radar = new RadarView(this, game);
+        FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(dp(150), dp(112), Gravity.TOP | Gravity.START);
+        rp.setMargins(dp(8), dp(8), 0, 0);
+        radar.setVisibility(game.defuse ? View.VISIBLE : View.GONE);
+        root.addView(radar, rp);
+
+        top = text(18);
+        root.addView(top, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
+        msg = text(16);
+        msg.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams mp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        mp.topMargin = dp(60);
+        root.addView(msg, mp);
+
+        info = text(14);
+        info.setPadding(dp(12), 0, 0, dp(8));
+        root.addView(info, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
 
         Button fire = btn("ОГОНЬ");
         fire.setOnTouchListener(this::onFire);
@@ -85,13 +111,29 @@ public class GameActivity extends Activity {
         reload.setOnClickListener(v -> in.reload = true);
         root.addView(reload, lp(64, Gravity.BOTTOM | Gravity.END, 160, 30));
 
-        final Button weapon = btn(Weapons.ALL[curWeapon].name);
-        weapon.setOnClickListener(v -> {
-            curWeapon = (curWeapon + 1) % Weapons.ALL.length;
-            in.weapon = curWeapon;
-            weapon.setText(Weapons.ALL[curWeapon].name);
+        weaponBtn = btn(Weapons.ALL[game.local.weapon].name);
+        weaponBtn.setOnClickListener(v -> switchWeapon());
+        root.addView(weaponBtn, lp(80, Gravity.BOTTOM | Gravity.END, 50, 150));
+
+        useBtn = btn("E");
+        useBtn.setOnTouchListener((v, e) -> {
+            int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_DOWN) in.use = true;
+            else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) in.use = false;
+            return true;
         });
-        root.addView(weapon, lp(80, Gravity.BOTTOM | Gravity.END, 50, 150));
+        useBtn.setVisibility(View.GONE);
+        root.addView(useBtn, lp(84, Gravity.BOTTOM | Gravity.END, 150, 110));
+
+        scopeBtn = btn("Прицел");
+        scopeBtn.setOnClickListener(v -> in.scope = !in.scope);
+        scopeBtn.setVisibility(View.GONE);
+        root.addView(scopeBtn, lp(70, Gravity.BOTTOM | Gravity.END, 50, 245));
+
+        buyBtn = btn("$");
+        buyBtn.setOnClickListener(v -> showBuy());
+        buyBtn.setVisibility(View.GONE);
+        root.addView(buyBtn, lp(70, Gravity.TOP | Gravity.END, 12, 62));
 
         Button exit = btn("X");
         exit.setOnClickListener(v -> finish());
@@ -99,6 +141,48 @@ public class GameActivity extends Activity {
 
         setContentView(root);
         hideBars();
+    }
+
+    // ----- действия -----
+    void switchWeapon() {
+        Game.Player p = game.local;
+        int next;
+        if (game.defuse) next = (p.weapon == p.secondary && p.primary >= 0) ? p.primary : p.secondary;
+        else next = (p.weapon + 1) % Weapons.ALL.length;
+        in.weapon = next;
+    }
+
+    void buy(int id) {
+        if (game.client && net != null) net.requestBuy(id);
+        else game.requestBuy(game.local, id);
+    }
+
+    void showBuy() {
+        final Game.Player p = game.local;
+        if (!game.canBuy(p)) return;
+        final List<Integer> ids = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        int[] ws = {1, 2, 3, p.team == Game.T ? 4 : 5, 6};
+        for (int id : ws) {
+            Weapons.W w = Weapons.ALL[id];
+            boolean own = p.primary == id || p.secondary == id;
+            ids.add(id);
+            names.add(w.name + "   $" + w.price + (own ? "   [есть]" : ""));
+        }
+        ids.add(Weapons.ARMOR);
+        names.add("Бронежилет   $" + Weapons.ARMOR_PRICE + (p.armor >= 100 ? "   [есть]" : ""));
+        if (p.team == Game.CT) {
+            ids.add(Weapons.KIT);
+            names.add("Набор сапёра (быстрое разминирование)   $" + Weapons.KIT_PRICE + (p.kit ? "   [есть]" : ""));
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Закупка   $" + p.money)
+            .setItems(names.toArray(new String[0]), (d, i) -> {
+                buy(ids.get(i));
+                h.postDelayed(this::showBuy, 200);
+            })
+            .setNegativeButton("Закрыть", null)
+            .show();
     }
 
     // ----- ввод -----
@@ -175,6 +259,14 @@ public class GameActivity extends Activity {
         return p;
     }
 
+    TextView text(int size) {
+        TextView t = new TextView(this);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(size);
+        t.setShadowLayer(4f, 1f, 1f, Color.BLACK);
+        return t;
+    }
+
     Button btn(String text) {
         Button x = new Button(this);
         x.setText(text);
@@ -211,23 +303,67 @@ public class GameActivity extends Activity {
         if (e > banked) { Skins.addCoins(this, e - banked); banked = e; }
     }
 
-    String hudText() {
+    String clock() {
+        if (game.state == Game.FREEZE) return "Закупка " + (int) Math.ceil(game.stateT);
+        if (game.state == Game.LIVE) {
+            if (game.bombState == 2) return "БОМБА " + (int) Math.ceil(game.bombT);
+            int t = (int) Math.ceil(game.stateT);
+            return (t / 60) + ":" + (t % 60 < 10 ? "0" : "") + (t % 60);
+        }
+        return game.state == Game.END ? "Конец раунда" : "Матч окончен";
+    }
+
+    void refreshHud() {
         Game.Player p = game.local;
         Weapons.W w = Weapons.ALL[p.weapon];
+        weaponBtn.setText(w.name);
+
+        if (game.defuse) {
+            top.setText("СПЕЦНАЗ " + game.score[Game.CT] + "    " + clock() + "    ТЕРРОРИСТЫ " + game.score[Game.T]);
+        } else {
+            top.setText("Убийств " + p.kills + "    Смертей " + p.deaths);
+        }
+
         StringBuilder s = new StringBuilder();
-        s.append(w.name).append("  ").append(p.reloadT > 0 ? "перезарядка" : (p.ammo + "/" + w.mag));
-        s.append("\nHP ").append(p.hp).append("   Убийств ").append(p.kills).append("   Смертей ").append(p.deaths);
-        s.append("\nМонеты +").append(earned());
-        if (!p.alive()) s.append("\nВы убиты, возрождение...");
+        s.append("HP ").append(p.hp);
+        if (game.defuse) s.append("    Броня ").append(p.armor).append("    $").append(p.money);
+        s.append("\n").append(w.name).append("   ").append(p.reloadT > 0 ? "перезарядка" : (p.ammo + "/" + w.mag));
+        if (!game.defuse) s.append("\nМонеты +").append(earned());
         if (!hostIp.isEmpty()) s.append("\nВы хост. Друзья вводят: ").append(hostIp);
         if (net != null && net.error != null) s.append("\nСеть: ").append(net.error);
         else if (joining && !net.joined) s.append("\nПодключение...");
-        return s.toString();
+        info.setText(s.toString());
+
+        StringBuilder m = new StringBuilder();
+        if (game.banner > 0 && game.banner < Game.BANNERS.length) m.append(Game.BANNERS[game.banner]);
+        if (game.defuse && game.state == Game.END && game.winnerTeam >= 0) {
+            m.append("\nРаунд за ").append(game.winnerTeam == Game.CT ? "спецназ" : "террористов");
+        }
+        String n = game.notice;
+        if (n != null) { notice = n; noticeUntil = System.currentTimeMillis() + 1500; game.notice = null; }
+        if (System.currentTimeMillis() < noticeUntil) m.append("\n").append(notice);
+        String hint = game.useHint(p);
+        if (game.defuse && !p.alive()) m.append("\nВы убиты. Наблюдаете за напарником.");
+        else if (hint != null) {
+            m.append("\nДержи E: ").append(hint);
+            if (p.useT > 0) {
+                float need = p.team == Game.T ? Game.PLANT_T : (p.kit ? 5f : 10f);
+                m.append(" ").append(Math.min(100, (int) (p.useT / need * 100))).append("%");
+            }
+        } else if (game.canBuy(p)) m.append("\nЗакупка: кнопка $");
+        msg.setText(m.toString());
+
+        useBtn.setText(hint == null ? "E" : hint);
+        useBtn.setVisibility(hint != null ? View.VISIBLE : View.GONE);
+        if (hint == null) in.use = false;
+        buyBtn.setVisibility(game.canBuy(p) ? View.VISIBLE : View.GONE);
+        scopeBtn.setVisibility(w.scope && p.alive() ? View.VISIBLE : View.GONE);
+        radar.invalidate();
     }
 
     final Runnable tick = new Runnable() {
         @Override public void run() {
-            hud.setText(hudText());
+            refreshHud();
             h.postDelayed(this, 100);
         }
     };

@@ -16,10 +16,10 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 public class MenuActivity extends Activity {
-    int map;
+    int map, team = 1;
     TextView coins;
     EditText ip;
-    Button mapBtn;
+    Button mapBtn, teamBtn;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -37,6 +37,11 @@ public class MenuActivity extends Activity {
         col.addView(title);
         col.addView(coins);
         col.addView(mapBtn, row());
+        teamBtn = button("", v -> {
+            team = 1 - team;
+            refresh();
+        });
+        col.addView(teamBtn, row());
         col.addView(button("Играть с ботами", v -> start("solo")), row());
         col.addView(button("Создать игру по Wi-Fi (хост)", v -> start("host")), row());
 
@@ -52,7 +57,7 @@ public class MenuActivity extends Activity {
             } else start("join");
         }), row());
         col.addView(button("Скины и магазин", v -> shop()), row());
-        col.addView(text("Карта должна совпадать у всех игроков.", 12));
+        col.addView(text("Закладка бомбы: 5 на 5, раунды, закупка. Карта должна совпадать у всех игроков.", 12));
 
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(Color.rgb(24, 28, 38));
@@ -65,12 +70,14 @@ public class MenuActivity extends Activity {
     void refresh() {
         coins.setText("Монеты: " + Skins.coins(this));
         mapBtn.setText("Карта: " + Maps.NAMES[map] + " (нажми, чтобы сменить)");
+        teamBtn.setText("Сторона в закладке бомбы: " + (team == 1 ? "Спецназ" : "Террористы"));
     }
 
     void start(String mode) {
         Intent i = new Intent(this, GameActivity.class);
         i.putExtra("mode", mode);
         i.putExtra("map", map);
+        i.putExtra("team", team);
         i.putExtra("ip", ip.getText().toString().trim());
         startActivity(i);
     }
