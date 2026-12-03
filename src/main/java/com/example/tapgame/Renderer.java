@@ -36,7 +36,10 @@ public class Renderer implements GLSurfaceView.Renderer {
     final Game game;
     final Game.Input in;
     int prog, aPos, aNorm, uVP, uModel, uSize, uColor;
-    FloatBuffer cube, lineBuf;
+    FloatBuffer cube, cyl, lineBuf;
+    int cylCount, curShape = -1, curCount = 36;
+    final float[] gbase = new float[16];
+    final java.util.HashMap<Integer, float[]> anim = new java.util.HashMap<>();
     final float[] lineData = new float[12];
     final float[] proj = new float[16], view = new float[16], vp = new float[16];
     final float[] m = new float[16], base = new float[16];
@@ -83,6 +86,9 @@ public class Renderer implements GLSurfaceView.Renderer {
         uSize = GLES20.glGetUniformLocation(prog, "uSize");
         uColor = GLES20.glGetUniformLocation(prog, "uColor");
         cube = buf(cubeData());
+        float[] cd = cylData(12);
+        cylCount = cd.length / 6;
+        cyl = buf(cd);
         lineBuf = buf(lineData);
         GLES20.glEnable(GLES20.GL_DEPTH_TEST);
     }
@@ -142,7 +148,8 @@ public class Renderer implements GLSurfaceView.Renderer {
         Matrix.multiplyMM(vp, 0, proj, 0, view, 0);
 
         GLES20.glUseProgram(prog);
-        bindCube();
+        curShape = -1;
+        useShape(0);
         GLES20.glUniformMatrix4fv(uVP, 1, false, vp, 0);
 
         // пол
@@ -176,16 +183,24 @@ public class Renderer implements GLSurfaceView.Renderer {
         // другие игроки и боты
         for (Game.Player p : game.players) {
             if (p == cam || !p.alive()) continue;
+            float[] an = anim.get(p.id);
+            if (an == null) { an = new float[]{p.x, p.z, 0f, 0f}; anim.put(p.id, an); }
+            float moved = (float) Math.hypot(p.x - an[0], p.z - an[1]);
+            an[0] = p.x; an[1] = p.z;
+            float speed = Math.min(1f, moved / Math.max(dt, 0.001f) / 5f);
+            an[3] += (speed - an[3]) * Math.min(1f, dt * 8f);
+            an[2] += Math.min(moved, 0.5f) * 4.2f;
+            float sw = (float) Math.sin(an[2]) * 35f * an[3];
+
+            int pal = p.team >= 0 ? p.team : (p.bot ? 0 : 1);
             Matrix.setIdentityM(base, 0);
             Matrix.translateM(base, 0, p.x, 0f, p.z);
             Matrix.rotateM(base, 0, (float) Math.toDegrees(-p.yaw), 0f, 1f, 0f);
-            float[] body = p.team == Game.T ? TCOL : p.team == Game.CT ? CTCOL : (p.bot ? BOT : ALLY);
-            Weapons.W pw = Weapons.ALL[Math.max(0, Math.min(p.weapon, Weapons.ALL.length - 1))];
-            part(-0.13f, 0f, 0f, 0.20f, 0.80f, 0.25f, DARK);
-            part(0.13f, 0f, 0f, 0.20f, 0.80f, 0.25f, DARK);
-            part(0f, 0.8f, 0f, 0.60f, 0.70f, 0.30f, body);
-            part(0f, 1.5f, 0f, 0.28f, 0.28f, 0.28f, SKINTONE);
-            part(0.32f, 1.0f, -0.15f - pw.len / 2f, 0.10f, 0.12f, pw.len, Skins.color(p.skin));
+            drawParts(Models.CHAR, base, pal, null, sw, -sw);
+            System.arraycopy(base, 0, gbase, 0, 16);
+            Matrix.translateM(gbase, 0, Models.GUN_IN_HAND[0], Models.GUN_IN_HAND[1], Models.GUN_IN_HAND[2]);
+            int gw = Math.max(0, Math.min(p.weapon, Models.GUNS.length - 1));
+            drawParts(Models.GUNS[gw], gbase, pal, Skins.color(p.skin), 0f, 0f);
         }
 
         // трассеры выстрелов
@@ -204,37 +219,100 @@ public class Renderer implements GLSurfaceView.Renderer {
             GLES20.glDrawArrays(GLES20.GL_LINES, 0, 2);
         }
 
-        // оружие от первого лица (поверх всего)
+        curShape = -1;
+        useShape(0);
+        GLES20.glUniformMatrix4fv(uVP, 1, false, vp, 0);
+
+        // оружие и руки от первого лица (поверх всего)
         if (self && me.alive() && !me.scoped) {
-            Weapons.W cw = Weapons.ALL[me.weapon];
+            int gw = Math.max(0, Math.min(me.weapon, Models.GUNS.length - 1));
+            int pal = me.team >= 0 ? me.team : 1;
+            float t = now / 1e9f, amp = Math.min(1f, (float) Math.hypot(me.mx, me.mz));
+            float down = me.reloadT > 0 ? 0.18f : 0f;
             GLES20.glClear(GLES20.GL_DEPTH_BUFFER_BIT);
-            bindCube();
+            curShape = -1;
+            useShape(0);
             GLES20.glUniformMatrix4fv(uVP, 1, false, proj, 0);
-            float kick = me.kick * 0.08f, down = me.reloadT > 0 ? 0.15f : 0f;
-            Matrix.setIdentityM(m, 0);
-            Matrix.translateM(m, 0, 0.22f, -0.30f - down, -0.30f - cw.len / 2f + kick);
-            box(m, 0.09f, 0.12f, cw.len, Skins.color(me.skin));
-            Matrix.setIdentityM(m, 0);
-            Matrix.translateM(m, 0, 0.22f, -0.27f - down, -0.30f - cw.len - 0.15f + kick);
-            box(m, 0.04f, 0.04f, 0.30f, DARK);
+            Matrix.setIdentityM(gbase, 0);
+            Matrix.translateM(gbase, 0, 0.20f + (float) Math.sin(t * 8f) * 0.006f * amp,
+                -0.20f - down + (float) Math.abs(Math.sin(t * 8f)) * 0.008f * amp, -0.32f + me.kick * 0.07f);
+            Matrix.rotateM(gbase, 0, me.kick * 3f - (me.reloadT > 0 ? 25f : 0f), 1f, 0f, 0f);
+            drawParts(Models.GUNS[gw], gbase, pal, Skins.color(me.skin), 0f, 0f);
+            float[] sleeve = Models.TEAM_PAL[pal][0], skinTone = Models.TEAM_PAL[pal][2];
+            float lz = Models.MUZZLE[gw] * 0.55f;
+            hand(0.0f, -0.045f, 0.01f, skinTone, sleeve);
+            hand(-0.03f, -0.05f, gw <= 1 ? 0.0f : lz, skinTone, sleeve);
+            if (me.kick > 0.55f) {
+                System.arraycopy(gbase, 0, m, 0, 16);
+                Matrix.translateM(m, 0, 0f, 0.03f, Models.MUZZLE[gw] - 0.04f);
+                Matrix.rotateM(m, 0, (now / 3000000L) % 90, 0f, 0f, 1f);
+                Matrix.translateM(m, 0, 0f, -0.035f, 0f);
+                useShape(0);
+                box(m, 0.07f, 0.07f, 0.05f, YELLOW);
+            }
         }
     }
 
-    void part(float x, float y, float z, float sx, float sy, float sz, float[] c) {
+    /** Рука от первого лица: кисть и рукав, уходящий вниз к камере (координаты оружия в gbase). */
+    void hand(float x, float y, float z, float[] skinTone, float[] sleeve) {
+        System.arraycopy(gbase, 0, base, 0, 16);
         System.arraycopy(base, 0, m, 0, 16);
-        Matrix.translateM(m, 0, x, y, z);
-        box(m, sx, sy, sz, c);
+        Matrix.translateM(m, 0, x, y - 0.035f, z);
+        box(m, 0.07f, 0.07f, 0.08f, skinTone);
+        System.arraycopy(base, 0, m, 0, 16);
+        Matrix.translateM(m, 0, x + 0.01f, y - 0.07f, z + 0.20f);
+        Matrix.rotateM(m, 0, 22f, 1f, 0f, 0f);
+        Matrix.translateM(m, 0, 0f, -0.035f, 0f);
+        box(m, 0.075f, 0.075f, 0.34f, sleeve);
+    }
+
+    /** Рисует список деталей модели (см. Models). */
+    void drawParts(float[][] parts, float[] baseM, int team, float[] skin, float swL, float swR) {
+        for (float[] p : parts) {
+            int pt = (int) p[11];
+            if (pt != -1 && pt != team) continue;
+            System.arraycopy(baseM, 0, m, 0, 16);
+            int g = (int) p[10];
+            if (g == 1 || g == 2) {
+                float[] pv = Models.PIVOT[g];
+                Matrix.translateM(m, 0, pv[0], pv[1], pv[2]);
+                Matrix.rotateM(m, 0, g == 1 ? swL : swR, 1f, 0f, 0f);
+                Matrix.translateM(m, 0, -pv[0], -pv[1], -pv[2]);
+            }
+            Matrix.translateM(m, 0, p[1], p[2], p[3]);
+            Matrix.rotateM(m, 0, p[8], 0f, 0f, 1f);
+            int ci = (int) p[9];
+            float[] col = ci == 0 ? skin : ci >= 10 ? Models.TEAM_PAL[team][ci - 10] : Models.GUN_PAL[ci];
+            if (col == null) col = Models.GUN_PAL[1];
+            if (p[0] == 0f) {
+                Matrix.rotateM(m, 0, p[7], 1f, 0f, 0f);
+                Matrix.translateM(m, 0, 0f, -p[5] / 2f, 0f);
+                useShape(0);
+                box(m, p[4], p[5], p[6], col);
+            } else {
+                Matrix.rotateM(m, 0, p[7] - 90f, 1f, 0f, 0f);
+                Matrix.translateM(m, 0, 0f, -p[6] / 2f, 0f);
+                useShape(1);
+                box(m, p[4], p[6], p[4], col);
+            }
+        }
+    }
+
+    void useShape(int s) {
+        if (s == curShape) return;
+        curShape = s;
+        bind(s == 0 ? cube : cyl);
+        curCount = s == 0 ? 36 : cylCount;
     }
 
     void box(float[] model, float sx, float sy, float sz, float[] c) {
         GLES20.glUniformMatrix4fv(uModel, 1, false, model, 0);
         GLES20.glUniform3f(uSize, sx, sy, sz);
         GLES20.glUniform4f(uColor, c[0], c[1], c[2], 1f);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 36);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, curCount);
     }
 
-    void bindCube() { bind(cube); }
-    void bindLine() { bind(lineBuf); }
+    void bindLine() { bind(lineBuf); curShape = -1; }
 
     void bind(FloatBuffer b) {
         b.position(0);
@@ -261,6 +339,25 @@ public class Renderer implements GLSurfaceView.Renderer {
         fb.put(d);
         fb.position(0);
         return fb;
+    }
+
+    /** Цилиндр вдоль Y (y от 0 до 1, радиус 0.5): гладкие бока и две крышки. */
+    static float[] cylData(int n) {
+        float[] out = new float[n * 12 * 6];
+        int k = 0;
+        for (int i = 0; i < n; i++) {
+            double a0 = 2 * Math.PI * i / n, a1 = 2 * Math.PI * (i + 1) / n;
+            float c0 = (float) Math.cos(a0), s0 = (float) Math.sin(a0), c1 = (float) Math.cos(a1), s1 = (float) Math.sin(a1);
+            float[][] side = {
+                {0.5f * c0, 0f, 0.5f * s0, c0, 0f, s0}, {0.5f * c1, 0f, 0.5f * s1, c1, 0f, s1},
+                {0.5f * c1, 1f, 0.5f * s1, c1, 0f, s1}, {0.5f * c0, 0f, 0.5f * s0, c0, 0f, s0},
+                {0.5f * c1, 1f, 0.5f * s1, c1, 0f, s1}, {0.5f * c0, 1f, 0.5f * s0, c0, 0f, s0}};
+            float[][] top = {{0f, 1f, 0f, 0f, 1f, 0f}, {0.5f * c0, 1f, 0.5f * s0, 0f, 1f, 0f}, {0.5f * c1, 1f, 0.5f * s1, 0f, 1f, 0f}};
+            float[][] bot = {{0f, 0f, 0f, 0f, -1f, 0f}, {0.5f * c1, 0f, 0.5f * s1, 0f, -1f, 0f}, {0.5f * c0, 0f, 0.5f * s0, 0f, -1f, 0f}};
+            for (float[][] part : new float[][][]{side, top, bot})
+                for (float[] v : part) for (float x : v) out[k++] = x;
+        }
+        return out;
     }
 
     /** Куб: x,z от -0.5 до 0.5, y от 0 до 1. Вершина = позиция + нормаль. */
