@@ -26,6 +26,9 @@ public class Renderer implements GLSurfaceView.Renderer {
         " float d = max(dot(normalize(vN), normalize(vec3(0.4, 1.0, 0.3))), 0.0);" +
         " gl_FragColor = vec4(c * (0.45 + 0.55 * d), 1.0); }";
 
+    static final float[][] WALLPAL = {{0.42f, 0.43f, 0.47f}, {0.58f, 0.58f, 0.60f}, {0.66f, 0.22f, 0.16f},
+        {0.20f, 0.36f, 0.62f}, {0.26f, 0.50f, 0.32f}, {0.72f, 0.52f, 0.26f}};
+    static final float[] PLATFORM = {0.66f, 0.66f, 0.70f}, RAMP = {0.74f, 0.72f, 0.66f}, FLOOR_IN = {0.62f, 0.60f, 0.55f};
     static final float[] FLOOR = {0.76f, 0.68f, 0.50f}, FLOOR_DM = {0.30f, 0.50f, 0.30f},
         WALL = {0.62f, 0.55f, 0.45f}, WALL_DM = {0.55f, 0.57f, 0.62f}, CRATE = {0.72f, 0.52f, 0.26f},
         DARK = {0.15f, 0.15f, 0.18f}, SKINTONE = {0.9f, 0.72f, 0.58f},
@@ -36,14 +39,14 @@ public class Renderer implements GLSurfaceView.Renderer {
     final Game game;
     final Game.Input in;
     int prog, aPos, aNorm, uVP, uModel, uSize, uColor;
-    FloatBuffer cube, cyl, lineBuf;
+    FloatBuffer cube, cyl, wedge, lineBuf;
     int cylCount, curShape = -1, curCount = 36;
     final float[] gbase = new float[16];
     final java.util.HashMap<Integer, float[]> anim = new java.util.HashMap<>();
     final float[] lineData = new float[12];
     final float[] proj = new float[16], view = new float[16], vp = new float[16];
     final float[] m = new float[16], base = new float[16];
-    final List<float[]> walls = new ArrayList<>(), decals = new ArrayList<>();
+    final List<float[]> walls = new ArrayList<>(), decals = new ArrayList<>(), platforms = new ArrayList<>(), ramps = new ArrayList<>();
     float aspect = 1.7f;
     long last;
 
@@ -58,13 +61,23 @@ public class Renderer implements GLSurfaceView.Renderer {
                 if (h > 0) {
                     int k = i;
                     while (k + 1 < game.cols && game.hgt[k + 1][j] == h) k++;
-                    walls.add(new float[]{i * Game.CELL, j * Game.CELL, (k - i + 1) * Game.CELL, h});
+                    int col = h > 4f ? 0 : h > 2.7f ? 1 : h > 2f ? 2 + ((i / 3 + j) % 3) : 5;   // стена, перегородка, контейнер, ящик
+                    walls.add(new float[]{i * Game.CELL, j * Game.CELL, (k - i + 1) * Game.CELL, h, col});
+                    i = k + 1;
+                } else if (game.ramp[i][j] > 0) {
+                    ramps.add(new float[]{i, j, game.ramp[i][j], game.floor[i][j]});
+                    i++;
+                } else if (game.floor[i][j] > 0) {
+                    float fh = game.floor[i][j];
+                    int k = i;
+                    while (k + 1 < game.cols && game.ramp[k + 1][j] == 0 && game.hgt[k + 1][j] == 0 && game.floor[k + 1][j] == fh) k++;
+                    platforms.add(new float[]{i * Game.CELL, j * Game.CELL, (k - i + 1) * Game.CELL, fh});
                     i = k + 1;
                 } else {
                     int zn = game.zone[i][j];
                     if (zn > 0) {
                         int k = i;
-                        while (k + 1 < game.cols && game.zone[k + 1][j] == zn) k++;
+                        while (k + 1 < game.cols && game.zone[k + 1][j] == zn && game.hgt[k + 1][j] == 0) k++;
                         decals.add(new float[]{i * Game.CELL, j * Game.CELL, (k - i + 1) * Game.CELL, zn});
                         i = k + 1;
                     } else i++;
@@ -89,6 +102,7 @@ public class Renderer implements GLSurfaceView.Renderer {
         float[] cd = cylData(12);
         cylCount = cd.length / 6;
         cyl = buf(cd);
+        wedge = buf(wedgeData());
         lineBuf = buf(lineData);
         GLES20.glEnable(GLES20.GL_DEPTH_TEST);
     }
@@ -144,7 +158,8 @@ public class Renderer implements GLSurfaceView.Renderer {
         float pit = cam.pitch + (self ? cam.punch : 0f);
         float cp = (float) Math.cos(pit);
         float dx = (float) Math.sin(cam.yaw) * cp, dy = (float) Math.sin(pit), dz = (float) -Math.cos(cam.yaw) * cp;
-        Matrix.setLookAtM(view, 0, cam.x, Game.EYE, cam.z, cam.x + dx, Game.EYE + dy, cam.z + dz, 0f, 1f, 0f);
+        float ey = cam.y + Game.EYE;
+        Matrix.setLookAtM(view, 0, cam.x, ey, cam.z, cam.x + dx, ey + dy, cam.z + dz, 0f, 1f, 0f);
         Matrix.multiplyMM(vp, 0, proj, 0, view, 0);
 
         GLES20.glUseProgram(prog);
@@ -156,7 +171,7 @@ public class Renderer implements GLSurfaceView.Renderer {
         float W = game.cols * Game.CELL, D = game.rows * Game.CELL;
         Matrix.setIdentityM(m, 0);
         Matrix.translateM(m, 0, W / 2f, -0.05f, D / 2f);
-        box(m, W, 0.05f, D, game.defuse ? FLOOR : FLOOR_DM);
+        box(m, W, 0.05f, D, game.defuse ? FLOOR_IN : FLOOR_DM);
 
         // зоны закладки бомбы
         for (float[] d : decals) {
@@ -165,18 +180,36 @@ public class Renderer implements GLSurfaceView.Renderer {
             box(m, d[2], 0.03f, Game.CELL, d[3] == 1f ? SITE_A : SITE_B);
         }
 
-        // стены и ящики
+        // стены, контейнеры, ящики
         for (float[] b : walls) {
             Matrix.setIdentityM(m, 0);
             Matrix.translateM(m, 0, b[0] + b[2] / 2f, 0f, b[1] + Game.CELL / 2f);
-            box(m, b[2], b[3], Game.CELL, b[3] > 2f ? (game.defuse ? WALL : WALL_DM) : CRATE);
+            float[] wc = game.defuse ? WALLPAL[(int) b[4]] : (b[3] > 2f ? WALL_DM : CRATE);
+            box(m, b[2], b[3], Game.CELL, wc);
         }
+
+        // площадки (второй этаж)
+        for (float[] pl : platforms) {
+            Matrix.setIdentityM(m, 0);
+            Matrix.translateM(m, 0, pl[0] + pl[2] / 2f, 0f, pl[1] + Game.CELL / 2f);
+            box(m, pl[2], pl[3], Game.CELL, PLATFORM);
+        }
+
+        // пандусы
+        useShape(2);
+        for (float[] r : ramps) {
+            Matrix.setIdentityM(m, 0);
+            Matrix.translateM(m, 0, (r[0] + 0.5f) * Game.CELL, r[3], (r[1] + 0.5f) * Game.CELL);
+            Matrix.rotateM(m, 0, -90f * (r[2] - 1f), 0f, 1f, 0f);
+            box(m, Game.CELL, 1f, Game.CELL, RAMP);
+        }
+        useShape(0);
 
         // бомба на земле
         if (game.bombState == 1 || game.bombState == 2) {
             boolean blink = game.bombState == 2 && (now / 250000000L) % 2 == 0;
             Matrix.setIdentityM(m, 0);
-            Matrix.translateM(m, 0, game.bombX, 0.03f, game.bombZ);
+            Matrix.translateM(m, 0, game.bombX, game.floorAt(game.bombX, game.bombZ) + 0.03f, game.bombZ);
             box(m, 0.5f, 0.25f, 0.35f, blink ? YELLOW : RED);
         }
 
@@ -194,13 +227,14 @@ public class Renderer implements GLSurfaceView.Renderer {
 
             int pal = p.team >= 0 ? p.team : (p.bot ? 0 : 1);
             Matrix.setIdentityM(base, 0);
-            Matrix.translateM(base, 0, p.x, 0f, p.z);
+            Matrix.translateM(base, 0, p.x, p.y, p.z);
             Matrix.rotateM(base, 0, (float) Math.toDegrees(-p.yaw), 0f, 1f, 0f);
-            drawParts(Models.CHAR, base, pal, null, sw, -sw);
+            boolean near = (p.x - cam.x) * (p.x - cam.x) + (p.z - cam.z) * (p.z - cam.z) < 100f;
+            drawParts(Models.CHAR, base, pal, null, sw, -sw, true);
             System.arraycopy(base, 0, gbase, 0, 16);
             Matrix.translateM(gbase, 0, Models.GUN_IN_HAND[0], Models.GUN_IN_HAND[1], Models.GUN_IN_HAND[2]);
             int gw = Math.max(0, Math.min(p.weapon, Models.GUNS.length - 1));
-            drawParts(Models.GUNS[gw], gbase, pal, Skins.color(p.skin), 0f, 0f);
+            drawParts(Models.GUNS[gw], gbase, pal, Skins.color(p.skin), 0f, 0f, near);
         }
 
         // трассеры выстрелов
@@ -237,7 +271,7 @@ public class Renderer implements GLSurfaceView.Renderer {
             Matrix.translateM(gbase, 0, 0.20f + (float) Math.sin(t * 8f) * 0.006f * amp,
                 -0.20f - down + (float) Math.abs(Math.sin(t * 8f)) * 0.008f * amp, -0.32f + me.kick * 0.07f);
             Matrix.rotateM(gbase, 0, me.kick * 3f - (me.reloadT > 0 ? 25f : 0f), 1f, 0f, 0f);
-            drawParts(Models.GUNS[gw], gbase, pal, Skins.color(me.skin), 0f, 0f);
+            drawParts(Models.GUNS[gw], gbase, pal, Skins.color(me.skin), 0f, 0f, true);
             float[] sleeve = Models.TEAM_PAL[pal][0], skinTone = Models.TEAM_PAL[pal][2];
             float lz = Models.MUZZLE[gw] * 0.55f;
             hand(0.0f, -0.045f, 0.01f, skinTone, sleeve);
@@ -267,8 +301,9 @@ public class Renderer implements GLSurfaceView.Renderer {
     }
 
     /** Рисует список деталей модели (см. Models). */
-    void drawParts(float[][] parts, float[] baseM, int team, float[] skin, float swL, float swR) {
+    void drawParts(float[][] parts, float[] baseM, int team, float[] skin, float swL, float swR, boolean near) {
         for (float[] p : parts) {
+            if (p[12] == 1f && !near) continue;                // мелкие детали только вблизи
             int pt = (int) p[11];
             if (pt != -1 && pt != team) continue;
             System.arraycopy(baseM, 0, m, 0, 16);
@@ -301,8 +336,8 @@ public class Renderer implements GLSurfaceView.Renderer {
     void useShape(int s) {
         if (s == curShape) return;
         curShape = s;
-        bind(s == 0 ? cube : cyl);
-        curCount = s == 0 ? 36 : cylCount;
+        bind(s == 0 ? cube : s == 1 ? cyl : wedge);
+        curCount = s == 0 ? 36 : s == 1 ? cylCount : 18;
     }
 
     void box(float[] model, float sx, float sy, float sz, float[] c) {
@@ -339,6 +374,18 @@ public class Renderer implements GLSurfaceView.Renderer {
         fb.put(d);
         fb.position(0);
         return fb;
+    }
+
+    /** Клин для пандуса: x,z от -0.5 до 0.5, высота растёт от 0 до 1 к северу (-z). */
+    static float[] wedgeData() {
+        float s = 0.894f, c = 0.447f;
+        return new float[]{
+            -.5f, 0, .5f, 0, s, c,   .5f, 0, .5f, 0, s, c,   .5f, 1, -.5f, 0, s, c,
+            -.5f, 0, .5f, 0, s, c,   .5f, 1, -.5f, 0, s, c,  -.5f, 1, -.5f, 0, s, c,
+            .5f, 0, -.5f, 0, 0, -1,  -.5f, 0, -.5f, 0, 0, -1, -.5f, 1, -.5f, 0, 0, -1,
+            .5f, 0, -.5f, 0, 0, -1,  -.5f, 1, -.5f, 0, 0, -1,  .5f, 1, -.5f, 0, 0, -1,
+            -.5f, 0, .5f, -1, 0, 0,  -.5f, 0, -.5f, -1, 0, 0, -.5f, 1, -.5f, -1, 0, 0,
+            .5f, 0, .5f, 1, 0, 0,    .5f, 1, -.5f, 1, 0, 0,   .5f, 0, -.5f, 1, 0, 0};
     }
 
     /** Цилиндр вдоль Y (y от 0 до 1, радиус 0.5): гладкие бока и две крышки. */

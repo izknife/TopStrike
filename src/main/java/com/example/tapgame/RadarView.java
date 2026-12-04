@@ -29,6 +29,7 @@ public class RadarView extends View {
                 int z = game.zone[i][j];
                 if (h > 2f) p.setColor(Color.argb(220, 130, 130, 140));
                 else if (h > 0f) p.setColor(Color.argb(200, 150, 110, 60));
+                else if (game.floor[i][j] > 0f || game.ramp[i][j] > 0) p.setColor(Color.argb(150, 95, 100, 115));
                 else if (z == 1) p.setColor(Color.argb(110, 255, 140, 40));
                 else if (z == 2) p.setColor(Color.argb(110, 60, 190, 240));
                 else continue;

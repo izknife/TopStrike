@@ -10,7 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * Режим «бой насмерть» (карта со спавнами S): как раньше.
  */
 public class Game {
-    public static final float CELL = 2f, EYE = 1.6f, RADIUS = 0.35f, SPEED = 5f;
+    public static final float CELL = 2f, EYE = 1.6f, RADIUS = 0.35f, SPEED = 5f, STEP = 0.45f;
     public static final int T = 0, CT = 1;                       // команды
     public static final int FREEZE = 0, LIVE = 1, END = 2, OVER = 3;
     public static final float FREEZE_T = 5f, ROUND_T = 100f, PLANT_T = 3.2f, BOMB_T = 40f, BUY_LIVE = 15f;
@@ -24,7 +24,7 @@ public class Game {
     public static class Player {
         public int id, team = -1;
         public boolean bot, local, remote;
-        public float x, z, yaw, pitch;               // yaw=0 смотрит на -Z, плюс = вправо
+        public float x, y, z, yaw, pitch;            // y = высота ног над землёй; yaw=0 смотрит на -Z, плюс = вправо
         public int hp = 100, weapon = 0, ammo = 15, skin, kills, deaths;
         public int armor, money = START_MONEY, primary = -1, secondary = 0;
         public boolean kit, scoped, use, fire, reload;
@@ -50,7 +50,10 @@ public class Game {
     }
 
     public final int cols, rows;
-    public final float[][] hgt;                       // высота блока в клетке [x][z]
+    public final float[][] hgt;                       // высота сплошного блока (стена, ящик) в клетке [x][z]
+    public final float[][] floor;                     // высота пола (площадки) или низа пандуса
+    public final int[][] ramp;                        // 0 нет, 1 вверх на север (-z), 2 на восток, 3 на юг, 4 на запад
+    final float[][] cfloor;                           // высота пола в центре клетки
     public final int[][] zone;                        // 0 нет, 1 = A, 2 = B
     public final List<float[]> spawns = new ArrayList<>(), spT = new ArrayList<>(), spCT = new ArrayList<>();
     public final List<List<int[]>> zoneCells = new ArrayList<>();
@@ -84,6 +87,9 @@ public class Game {
         rows = map.length;
         cols = map[0].length();
         hgt = new float[cols][rows];
+        floor = new float[cols][rows];
+        ramp = new int[cols][rows];
+        cfloor = new float[cols][rows];
         zone = new int[cols][rows];
         for (int i = 0; i < 3; i++) zoneCells.add(new ArrayList<int[]>());
         for (int j = 0; j < rows; j++)
@@ -91,7 +97,13 @@ public class Game {
                 char ch = map[j].charAt(i);
                 float[] c = {(i + 0.5f) * CELL, (j + 0.5f) * CELL};
                 if (ch == '#') hgt[i][j] = 3f;
+                else if (ch == 'H') hgt[i][j] = 5f;
+                else if (ch == 'K') hgt[i][j] = 2.4f;
                 else if (ch == '=') hgt[i][j] = 1f;
+                else if (ch == '1') floor[i][j] = 1f;
+                else if (ch == '2') floor[i][j] = 2f;
+                else if ("^>v<".indexOf(ch) >= 0) { ramp[i][j] = "^>v<".indexOf(ch) + 1; floor[i][j] = 0f; }
+                else if ("nesw".indexOf(ch) >= 0) { ramp[i][j] = "nesw".indexOf(ch) + 1; floor[i][j] = 1f; }
                 else if (ch == 'S') spawns.add(c);
                 else if (ch == 'T') spT.add(c);
                 else if (ch == 'C') spCT.add(c);
@@ -101,6 +113,8 @@ public class Game {
                     zoneCells.get(s).add(new int[]{i, j});
                 }
             }
+        for (int j = 0; j < rows; j++)
+            for (int i = 0; i < cols; i++) cfloor[i][j] = floorAt((i + 0.5f) * CELL, (j + 0.5f) * CELL);
         defuse = !spT.isEmpty() && !spCT.isEmpty() && !zoneCells.get(1).isEmpty() && !zoneCells.get(2).isEmpty();
         for (int s = 1; s <= 2; s++) {
             List<int[]> zc = zoneCells.get(s);
@@ -129,7 +143,7 @@ public class Game {
             if (team >= 0) {
                 List<float[]> sp = team == T ? spT : spCT;
                 float[] s = sp.get(p.id % sp.size());
-                p.x = s[0]; p.z = s[1];
+                p.x = s[0]; p.z = s[1]; p.y = floorAt(p.x, p.z);
             }
         } else spawn(p);
         players.add(p);
@@ -179,7 +193,7 @@ public class Game {
             d += rnd.nextFloat() * 6f;
             if (d > bd) { bd = d; best = s; }
         }
-        p.x = best[0]; p.z = best[1];
+        p.x = best[0]; p.z = best[1]; p.y = floorAt(p.x, p.z);
         p.lastX = p.x; p.lastZ = p.z;
         p.hp = 100;
         p.ammo = Weapons.ALL[p.weapon].mag;
@@ -195,16 +209,38 @@ public class Game {
         return hgt[i][j];
     }
 
+    /** Высота пола в точке: площадки и пандусы (плавно). */
+    public float floorAt(float x, float z) {
+        int i = (int) Math.floor(x / CELL), j = (int) Math.floor(z / CELL);
+        if (i < 0 || j < 0 || i >= cols || j >= rows) return 0f;
+        float f = floor[i][j];
+        int r = ramp[i][j];
+        if (r > 0) {
+            float fx = x / CELL - i, fz = z / CELL - j;
+            f += r == 1 ? 1f - fz : r == 2 ? fx : r == 3 ? fz : 1f - fx;
+        }
+        return f;
+    }
+
+    /** Верх всего, что есть в точке: блок или пол (для пуль). */
+    public float topAt(float x, float z) {
+        float h = heightAt(x, z);
+        return h > 0 ? h : floorAt(x, z);
+    }
+
     public int siteAt(float x, float z) {
         int i = (int) Math.floor(x / CELL), j = (int) Math.floor(z / CELL);
         if (i < 0 || j < 0 || i >= cols || j >= rows) return 0;
         return zone[i][j];
     }
 
-    boolean blocked(float x, float z) {
+    boolean blocked(float x, float z, float y) {
         float r = RADIUS;
-        return heightAt(x - r, z - r) > 0 || heightAt(x + r, z - r) > 0
-            || heightAt(x - r, z + r) > 0 || heightAt(x + r, z + r) > 0;
+        if (heightAt(x - r, z - r) > 0 || heightAt(x + r, z - r) > 0
+            || heightAt(x - r, z + r) > 0 || heightAt(x + r, z + r) > 0) return true;
+        float lim = y + STEP;                           // слишком высокий уступ не пускает
+        return floorAt(x - r, z - r) > lim || floorAt(x + r, z - r) > lim
+            || floorAt(x - r, z + r) > lim || floorAt(x + r, z + r) > lim;
     }
 
     int ci(float x) { return Math.max(0, Math.min(cols - 1, (int) Math.floor(x / CELL))); }
@@ -235,7 +271,7 @@ public class Game {
             p.ammo = p.stash[p.weapon];
             List<float[]> sp = p.team == T ? spT : spCT;
             float[] s = sp.get(k[p.team]++ % sp.size());
-            p.x = s[0]; p.z = s[1]; p.lastX = p.x; p.lastZ = p.z;
+            p.x = s[0]; p.z = s[1]; p.y = floorAt(p.x, p.z); p.lastX = p.x; p.lastZ = p.z;
             p.yaw = (float) Math.atan2(cols * CELL / 2f - p.x, -(rows * CELL / 2f - p.z));
             p.pitch = 0;
             p.mx = 0; p.mz = 0; p.use = false; p.useT = 0; p.fire = false; p.reload = false;
@@ -454,8 +490,11 @@ public class Game {
         float len = (float) Math.sqrt(vx * vx + vz * vz);
         if (len > 1f) { vx /= len; vz /= len; }
         float nx = p.x + vx * sp * dt, nz = p.z + vz * sp * dt;
-        if (!blocked(nx, p.z)) p.x = nx;
-        if (!blocked(p.x, nz)) p.z = nz;
+        if (!blocked(nx, p.z, p.y)) p.x = nx;
+        if (!blocked(p.x, nz, p.y)) p.z = nz;
+        float fy = floorAt(p.x, p.z);                   // идём вверх плавно, спрыгиваем быстро
+        if (fy >= p.y) p.y = Math.min(fy, p.y + 8f * dt);
+        else p.y = Math.max(fy, p.y - 14f * dt);
     }
 
     void weaponTick(Player p, float dt) {
@@ -487,7 +526,7 @@ public class Game {
         float sp = w.spread + w.move * sf + w.bloom * Math.min(p.recoil, 8f);
         if (w.scope && !p.scoped) sp = 0.10f + w.move * sf;      // снайперка без прицела мажет
         if (p.bot) sp += 0.004f;
-        float ox = p.x, oy = EYE, oz = p.z;
+        float ox = p.x, oy = p.y + EYE, oz = p.z;
         for (int k = 0; k < w.pellets; k++) {
             float yaw = p.yaw + (rnd.nextFloat() - 0.5f) * 2f * sp;
             float pit = p.pitch + p.punch + (rnd.nextFloat() - 0.5f) * 2f * sp;
@@ -498,11 +537,11 @@ public class Game {
             boolean head = false;
             for (Player q : players) {
                 if (q == p || !q.alive() || (p.team >= 0 && q.team == p.team)) continue;
-                float t = sphere(ox, oy, oz, dx, dy, dz, q.x, 1.55f, q.z, 0.25f);
+                float t = sphere(ox, oy, oz, dx, dy, dz, q.x, q.y + 1.55f, q.z, 0.25f);
                 if (t >= 0 && t < best) { best = t; hit = q; head = true; }
-                t = sphere(ox, oy, oz, dx, dy, dz, q.x, 1.0f, q.z, 0.45f);
+                t = sphere(ox, oy, oz, dx, dy, dz, q.x, q.y + 1.0f, q.z, 0.45f);
                 if (t >= 0 && t < best) { best = t; hit = q; head = false; }
-                t = sphere(ox, oy, oz, dx, dy, dz, q.x, 0.4f, q.z, 0.4f);
+                t = sphere(ox, oy, oz, dx, dy, dz, q.x, q.y + 0.4f, q.z, 0.4f);
                 if (t >= 0 && t < best) { best = t; hit = q; head = false; }
             }
             tracers.add(new float[]{ox + dx * 0.6f, oy - 0.15f, oz + dz * 0.6f,
@@ -532,7 +571,7 @@ public class Game {
         for (float t = 0.2f; t < range; t += 0.1f) {
             float y = oy + dy * t;
             if (y < 0) return t;
-            if (y < heightAt(ox + dx * t, oz + dz * t)) return t;
+            if (y < topAt(ox + dx * t, oz + dz * t)) return t;
         }
         return range;
     }
@@ -541,8 +580,8 @@ public class Game {
     public boolean canSee(Player a, Player b) {
         float dx = b.x - a.x, dz = b.z - a.z, dist = (float) Math.sqrt(dx * dx + dz * dz);
         if (dist < 0.05f) return true;
-        float dy = 1.15f - EYE, L = (float) Math.sqrt(dist * dist + dy * dy);
-        return castWall(a.x, EYE, a.z, dx / L, dy / L, dz / L, L) >= L - 0.4f;
+        float dy = (b.y + 1.15f) - (a.y + EYE), L = (float) Math.sqrt(dist * dist + dy * dy);
+        return castWall(a.x, a.y + EYE, a.z, dx / L, dy / L, dz / L, L) >= L - 0.4f;
     }
 
     static float sphere(float ox, float oy, float oz, float dx, float dy, float dz,
@@ -588,7 +627,7 @@ public class Game {
 
         float step = 3.2f * dt;
         b.yaw += Math.max(-step, Math.min(step, wrap(want - b.yaw)));
-        b.pitch = (float) Math.atan2(1.15f - EYE, dist);
+        b.pitch = (float) Math.atan2((t.y + 1.15f) - (b.y + EYE), dist);
         if (los && dist < 40f && Math.abs(wrap(aim - b.yaw)) < 0.12f) b.fire = true;
     }
 
@@ -607,6 +646,7 @@ public class Game {
             for (int d = 0; d < 8; d++) {
                 int ni = c[0] + DX[d], nj = c[1] + DZ[d];
                 if (!free(ni, nj) || f[ni][nj] != 9999) continue;
+                if (cfloor[c[0]][c[1]] - cfloor[ni][nj] > 0.6f) continue;      // из ni в c не подняться
                 if (d >= 4 && !(free(c[0] + DX[d], c[1]) && free(c[0], c[1] + DZ[d]))) continue;
                 f[ni][nj] = f[c[0]][c[1]] + 1;
                 q.add(new int[]{ni, nj});
@@ -625,6 +665,7 @@ public class Game {
         for (int d = 0; d < 8; d++) {
             int ni = ci + DX[d], nj = cj + DZ[d];
             if (!free(ni, nj)) continue;
+            if (cfloor[ni][nj] - cfloor[ci][cj] > 0.6f) continue;
             if (d >= 4 && !(free(ci + DX[d], cj) && free(ci, cj + DZ[d]))) continue;
             if (f[ni][nj] < best) { best = f[ni][nj]; bi = ni; bj = nj; }
         }
@@ -681,7 +722,7 @@ public class Game {
             alertSite[b.team] = d2(e.x, e.z, siteC[1][0], siteC[1][1]) < d2(e.x, e.z, siteC[2][0], siteC[2][1]) ? 1 : 2;
             alertT[b.team] = 10f;
             b.yaw += Math.max(-7f * dt, Math.min(7f * dt, wrap(aim - b.yaw)));
-            b.pitch = (float) Math.atan2(1.2f - EYE, dist);
+            b.pitch = (float) Math.atan2((e.y + 1.2f) - (b.y + EYE), dist);
             b.mx = b.reactT > 0 ? (float) Math.sin(time * 3f + b.id) * 0.6f : 0f;
             if (b.reactT <= 0 && Math.abs(wrap(aim - b.yaw)) < 0.07f) b.fire = true;
             return;
@@ -780,7 +821,7 @@ public class Game {
             int id = Integer.parseInt(f[0]);
             Player p = byId(id);
             if (p == null) { p = new Player(); p.id = id; players.add(p); }
-            p.x = Float.parseFloat(f[1]); p.z = Float.parseFloat(f[2]);
+            p.x = Float.parseFloat(f[1]); p.z = Float.parseFloat(f[2]); p.y = floorAt(p.x, p.z);
             if (id != myId) { p.yaw = Float.parseFloat(f[3]); p.pitch = Float.parseFloat(f[4]); }
             p.hp = Integer.parseInt(f[5]); p.weapon = Integer.parseInt(f[6]);
             p.skin = Integer.parseInt(f[7]); p.kills = Integer.parseInt(f[8]);
